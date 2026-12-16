@@ -12,6 +12,11 @@ type User = {
 
 export type Options = {
   issuer: string;
+  /**
+   * Base URL the browser uses to reach this server, if it differs from the issuer (e.g. in Docker Compose).
+   * Used for the authorization and logout endpoints in the discovery document. Defaults to the issuer.
+   */
+  publicUrl?: string;
   users: User[];
   baseClaims?: {
     [key: string]: unknown;
@@ -20,6 +25,8 @@ export type Options = {
     [key: string]: string[];
   };
   tokenExpiration?: number;
+  /** Refresh token lifetime in seconds. Refresh tokens are issued when `offline_access` is requested. */
+  refreshTokenExpiration?: number;
   keys?: {
     publicKey: string;
     privateKey: string;
@@ -29,14 +36,34 @@ export type Options = {
   };
 };
 
-const KID = 'mock-key-id';
+type AuthParams = {
+  client_id: string;
+  redirect_uri: string;
+  response_type: string;
+  scope: string;
+  state?: string;
+  nonce?: string;
+  code_challenge?: string;
+  code_challenge_method?: string;
+};
+
+type Grant = {
+  sub: string;
+  client_id: string;
+  scope: string;
+};
+
+// Cookies are shared between all ports on localhost, so the name must not clash with the app under development
+const SESSION_COOKIE = 'oidc_mock_sid';
 
 // Basic PEM format regex (very permissive)
 const pemRegex = /-----BEGIN ([A-Z ]+)-----\r?\n([A-Za-z0-9+/=\r\n]+)-----END \1-----/;
 
 const oidcMockServerMiddleware = ({
   issuer,
+  publicUrl = issuer,
   tokenExpiration = 3600,
+  refreshTokenExpiration = 30 * 24 * 3600,
   users,
   baseClaims,
   scopes,
@@ -46,11 +73,20 @@ const oidcMockServerMiddleware = ({
   /**
    * Create JSON Web Key Set (JWKS) for the public key
    */
-  function createJwks(publicKey: crypto.KeyObject): { keys: crypto.JsonWebKey[] } {
+  function createJwks(publicKey: crypto.KeyObject, kid: string): { keys: crypto.JsonWebKey[] } {
     const publicJwk = publicKey.export({ format: 'jwk' });
     return {
-      keys: [{ ...publicJwk, alg: 'RS256', use: 'sig', kid: KID }],
+      keys: [{ ...publicJwk, alg: 'RS256', use: 'sig', kid }],
     };
+  }
+
+  /**
+   * Derive the key ID from the key itself (RFC 7638 thumbprint), so that clients
+   * with a cached JWKS notice when the key pair has changed
+   */
+  function createKeyId(publicKey: crypto.KeyObject): string {
+    const { e, kty, n } = publicKey.export({ format: 'jwk' });
+    return base64urlEncode(crypto.createHash('sha256').update(JSON.stringify({ e, kty, n })).digest());
   }
 
   /**
@@ -179,48 +215,46 @@ const oidcMockServerMiddleware = ({
   }
 
   /**
-   * Validate the query parameters for the authorization request
-   * This function checks if all required parameters are present and returns them in a structured format.
-   * If any parameter is missing, it returns false.
-   * @param payload
-   * @returns Validated query parameters or false if validation fails
+   * Validate the query parameters for the authorization request.
+   * `state`, `nonce` and PKCE are optional, since not every client sends them.
+   * @param query
+   * @returns The validated parameters, or a description of what is wrong with the request
    */
-  function validateAuthQueryParams(payload: any):
-    | false
-    | {
-        client_id: string;
-        redirect_uri: string;
-        code_challenge: string;
-        code_challenge_method: string;
-        response_type: string;
-        state: string;
-        nonce: string;
-        scope: string;
-      } {
-    const { client_id, redirect_uri, code_challenge, code_challenge_method, response_type, state, nonce, scope } =
-      payload;
-    if (
-      !client_id ||
-      !redirect_uri ||
-      !code_challenge ||
-      !code_challenge_method ||
-      !response_type ||
-      !state ||
-      !nonce ||
-      !scope
-    ) {
-      return false;
+  function parseAuthParams(query: Record<string, unknown>): { params: AuthParams } | { error: string } {
+    const get = (name: string) => query[name]?.toString() || undefined;
+
+    const missing = ['client_id', 'redirect_uri', 'response_type', 'scope'].filter(name => !get(name));
+    if (missing.length > 0) {
+      return { error: `Missing required parameter(s): ${missing.join(', ')}` };
+    }
+
+    const redirect_uri = get('redirect_uri')!;
+    if (!URL.canParse(redirect_uri)) {
+      return { error: `redirect_uri is not an absolute URL: ${redirect_uri}` };
+    }
+
+    const code_challenge = get('code_challenge');
+    let code_challenge_method = get('code_challenge_method');
+    if (code_challenge) {
+      code_challenge_method ??= 'plain'; // Default per RFC 7636
+      if (!['S256', 'plain'].includes(code_challenge_method)) {
+        return { error: `Unsupported code_challenge_method: ${code_challenge_method}` };
+      }
+    } else if (code_challenge_method) {
+      return { error: 'code_challenge_method was sent without code_challenge' };
     }
 
     return {
-      client_id: client_id.toString(),
-      redirect_uri: redirect_uri.toString(),
-      code_challenge: code_challenge.toString(),
-      code_challenge_method: code_challenge_method.toString(),
-      response_type: response_type.toString(),
-      state: state.toString(),
-      nonce: nonce.toString(),
-      scope: scope.toString(),
+      params: {
+        client_id: get('client_id')!,
+        redirect_uri,
+        response_type: get('response_type')!,
+        scope: get('scope')!,
+        state: get('state'),
+        nonce: get('nonce'),
+        code_challenge,
+        code_challenge_method,
+      },
     };
   }
 
@@ -228,16 +262,19 @@ const oidcMockServerMiddleware = ({
   try {
     z.object({
       issuer: z.string().url(),
+      publicUrl: z.string().url(),
       users: z.array(z.object({ sub: z.string() })),
       baseClaims: z.object({}).optional(),
       scopes: z.record(z.string(), z.array(z.string())).optional(),
+      tokenExpiration: z.number(),
+      refreshTokenExpiration: z.number(),
       keys: z
         .object({
           publicKey: z.string().refine(val => pemRegex.test(val), { message: 'Invalid public key PEM format' }),
           privateKey: z.string().refine(val => pemRegex.test(val), { message: 'Invalid private key PEM format' }),
         })
         .optional(),
-    }).parse({ issuer, users, baseClaims, scopes });
+    }).parse({ issuer, publicUrl, users, baseClaims, scopes, tokenExpiration, refreshTokenExpiration, keys });
   } catch (error) {
     if (error instanceof z.ZodError) {
       const formattedErrors = error.issues.map(err => `${err.path.join('.')}: ${err.message}`).join(', ');
@@ -248,33 +285,116 @@ const oidcMockServerMiddleware = ({
 
   const router = express.Router();
   const { publicKey, privateKey } = resolveKeyObjects(keys);
-  const jwks = createJwks(publicKey);
+  const kid = createKeyId(publicKey);
+  const jwks = createJwks(publicKey, kid);
+  const issuerBase = issuer.replace(/\/+$/, '');
+  const publicBase = publicUrl.replace(/\/+$/, '');
   const userSessions = new Set<string>();
-  const authCodes = new Map<
-    string,
-    {
-      code: string;
-      client_id: string;
-      redirect_uri: string;
-      code_challenge: string;
-      code_challenge_method: string;
-      sub: string;
-      response_type: string;
-      nonce: string;
-      scope: string;
+  const authCodes = new Map<string, AuthParams & { sub: string }>();
+  const refreshTokens = new Map<string, Grant & { expiresAt: number }>();
+
+  /**
+   * Create an authorization code and send the browser back to the client with it
+   */
+  function redirectWithCode(res: express.Response, params: AuthParams, sub: string): void {
+    const code = crypto.randomUUID();
+    authCodes.set(code, { ...params, sub });
+
+    const url = new URL(params.redirect_uri);
+    url.searchParams.set('code', code);
+    if (params.state) url.searchParams.set('state', params.state);
+    res.redirect(url.toString());
+  }
+
+  function sendTokenError(res: express.Response, error: string, description: string): void {
+    res.status(400).json({ error, error_description: description });
+  }
+
+  /**
+   * Sign and send the tokens for a grant
+   * @param grant The user, client and originally granted scope
+   * @param options.scope Scope for the new tokens, if narrower than the granted scope
+   */
+  function sendTokens(res: express.Response, grant: Grant, options: { scope?: string; nonce?: string } = {}): void {
+    const user = users.find(u => u.sub === grant.sub);
+    if (!user) {
+      sendTokenError(res, 'invalid_grant', `User with sub ${grant.sub} does not exist.`);
+      return;
     }
-  >();
+
+    const now = Math.floor(Date.now() / 1000);
+    const requiredClaims = {
+      sub: user.sub,
+      iss: issuer,
+      aud: grant.client_id,
+      exp: now + tokenExpiration,
+      iat: now,
+      nonce: options.nonce,
+    };
+
+    const attributes: Record<string, unknown> = {
+      ...baseClaims,
+      ...user,
+    };
+
+    const requestedClaims: Record<string, unknown> = {};
+    for (const scope of (options.scope ?? grant.scope).split(' ')) {
+      for (const claim of scopes?.[scope] ?? []) {
+        requestedClaims[claim] = attributes[claim];
+      }
+    }
+
+    const token = signJwt({ ...requiredClaims, ...requestedClaims }, privateKey, { algorithm: 'RS256', keyid: kid });
+
+    let refreshToken: string | undefined;
+    if (grant.scope.split(' ').includes('offline_access')) {
+      refreshToken = crypto.randomUUID();
+      refreshTokens.set(refreshToken, {
+        sub: grant.sub,
+        client_id: grant.client_id,
+        scope: grant.scope,
+        expiresAt: Date.now() + refreshTokenExpiration * 1000,
+      });
+    }
+
+    res.set('Cache-Control', 'no-store').json({
+      access_token: token,
+      id_token: token,
+      refresh_token: refreshToken,
+      token_type: 'Bearer',
+      expires_in: tokenExpiration,
+    });
+  }
 
   router.use(express.urlencoded({ extended: true }));
   router.use(express.json());
   router.use(cookieParser());
+
+  // Allow browser apps on other origins to call the endpoints that are used via fetch.
+  // Limited to these paths so that other routes of a host app are not affected.
+  router.all(['/.well-known/openid-configuration', '/token_keys', '/oauth/token', '/userinfo'], (req, res, next) => {
+    res.set('Access-Control-Allow-Origin', '*');
+    if (req.method !== 'OPTIONS') {
+      next();
+      return;
+    }
+    res.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.set('Access-Control-Allow-Headers', req.get('Access-Control-Request-Headers') || 'Authorization, Content-Type');
+    res.sendStatus(204);
+  });
 
   router.get('/users', (req, res) => {
     res.json(users);
   });
 
   router.get('/oauth/authorize', (req, res) => {
-    const sid = req.cookies.sid as string | undefined;
+    const result = parseAuthParams(req.query);
+    if ('error' in result) {
+      res.status(400).json({ error: 'invalid_request', error_description: result.error });
+      return;
+    }
+
+    const sid = req.cookies[SESSION_COOKIE] as string | undefined;
     const hasSession = sid ? userSessions.has(sid) : false;
 
     // Show login form if no session exists
@@ -282,29 +402,17 @@ const oidcMockServerMiddleware = ({
       const query = new URLSearchParams(req.query as any).toString();
       res.send(`
             <div style="display: flex; flex-direction: column; align-items: center; height: 100vh; justify-content: center;">
-              <form method="POST" action="/login?${query}">
+              <form method="POST" action="../login?${query}">
                 <input name="username" autofocus placeholder="Username (sub)" required />
                 <button type="submit">Login</button>
               </form>
-              <a target="_blank" href="/users">View available users</a>
+              <a target="_blank" href="../users">View available users</a>
             </div>
           `);
       return;
     }
 
-    const queryParams = validateAuthQueryParams(req.query);
-    if (!queryParams) {
-      res.status(400).json({ error: 'Invalid request' });
-      return;
-    }
-
-    const code = crypto.randomUUID();
-    authCodes.set(code, {
-      code,
-      sub: sid!,
-      ...queryParams,
-    });
-    return res.redirect(`${queryParams.redirect_uri}?code=${code}&state=${queryParams.state}`);
+    redirectWithCode(res, result.params, sid!);
   });
 
   router.post('/login', (req, res) => {
@@ -319,87 +427,85 @@ const oidcMockServerMiddleware = ({
       return;
     }
 
-    const sid = req.body.username as string;
-
-    const queryParams = validateAuthQueryParams(req.query);
-    if (!queryParams) {
-      res.status(400).json({ error: 'Invalid request' });
+    const result = parseAuthParams(req.query);
+    if ('error' in result) {
+      res.status(400).json({ error: 'invalid_request', error_description: result.error });
       return;
     }
 
-    userSessions.add(sid);
-    res.cookie('sid', sid, { httpOnly: true });
-
-    const code = crypto.randomUUID();
-    authCodes.set(code, {
-      code,
-      sub: sid,
-      ...queryParams,
-    });
-    res.redirect(`${queryParams.redirect_uri}?code=${code}&state=${queryParams.state}`);
+    userSessions.add(username);
+    res.cookie(SESSION_COOKIE, username, { httpOnly: true });
+    redirectWithCode(res, result.params, username);
   });
 
-  router.post('/oauth/token', (req, res) => {
-    const { code, code_verifier } = req.body;
+  function handleAuthorizationCodeGrant(body: Record<string, any>, res: express.Response): void {
+    const { code, code_verifier } = body;
     const auth = authCodes.get(code);
-
     if (!auth) {
-      res.status(400).json({ error: 'Invalid code' });
+      sendTokenError(res, 'invalid_grant', 'Invalid code');
       return;
     }
-
-    const expected =
-      auth.code_challenge_method === 'S256'
-        ? base64urlEncode(crypto.createHash('sha256').update(code_verifier).digest())
-        : code_verifier;
-
-    if (expected !== auth.code_challenge) {
-      res.status(400).json({ error: 'Invalid code_verifier' });
-      authCodes.delete(code);
-      return;
-    }
-
-    const user = users.find(u => u.sub === auth.sub);
-    if (!user) {
-      res.status(500).json({ error: `User with sub ${auth.sub} does not exist.` });
-      return;
-    }
-
-    const now = Math.floor(Date.now() / 1000);
-    const requiredClaims = {
-      sub: user.sub,
-      iss: issuer,
-      aud: auth.client_id,
-      exp: now + tokenExpiration,
-      iat: now,
-      nonce: auth.nonce,
-    };
-
-    const attributes = {
-      ...baseClaims,
-      ...user,
-    };
-
-    const requestedScopes = auth.scope.split(' ');
-    const requestedClaims = requestedScopes.reduce<Record<string, unknown>>((acc, scope) => {
-      const claims = scopes?.[scope];
-      if (claims) {
-        claims.forEach(claim => {
-          acc[claim] = attributes[claim];
-        });
-      }
-      return acc;
-    }, {});
-
-    const token = signJwt({ ...requiredClaims, ...requestedClaims }, privateKey, { algorithm: 'RS256', keyid: KID });
     authCodes.delete(code);
 
-    res.json({
-      access_token: token,
-      id_token: token,
-      token_type: 'Bearer',
-      expires_in: tokenExpiration,
-    });
+    // Only clients that started the flow with PKCE have to complete it
+    if (auth.code_challenge) {
+      if (typeof code_verifier !== 'string') {
+        sendTokenError(res, 'invalid_grant', 'Missing code_verifier');
+        return;
+      }
+      const expected =
+        auth.code_challenge_method === 'S256'
+          ? base64urlEncode(crypto.createHash('sha256').update(code_verifier).digest())
+          : code_verifier;
+      if (expected !== auth.code_challenge) {
+        sendTokenError(res, 'invalid_grant', 'Invalid code_verifier');
+        return;
+      }
+    }
+
+    sendTokens(res, auth, { nonce: auth.nonce });
+  }
+
+  /**
+   * Refresh tokens are rotated: each one can be used once and is replaced by the one in the response
+   */
+  function handleRefreshTokenGrant(body: Record<string, any>, res: express.Response): void {
+    const { refresh_token, scope } = body;
+    const grant = refreshTokens.get(refresh_token);
+    if (!grant) {
+      sendTokenError(res, 'invalid_grant', 'Unknown or already used refresh_token');
+      return;
+    }
+    if (Date.now() >= grant.expiresAt) {
+      refreshTokens.delete(refresh_token);
+      sendTokenError(res, 'invalid_grant', 'Expired refresh_token');
+      return;
+    }
+
+    const requestedScope = typeof scope === 'string' && scope ? scope : undefined;
+    const grantedScopes = grant.scope.split(' ');
+    const notGranted = requestedScope?.split(' ').filter(s => !grantedScopes.includes(s)) ?? [];
+    if (notGranted.length > 0) {
+      sendTokenError(res, 'invalid_scope', `Scope(s) not originally granted: ${notGranted.join(', ')}`);
+      return;
+    }
+
+    refreshTokens.delete(refresh_token);
+    sendTokens(res, grant, { scope: requestedScope });
+  }
+
+  router.post('/oauth/token', (req, res) => {
+    const body = req.body ?? {};
+    // Requests without a grant_type are treated as an authorization code exchange
+    const grantType = body.grant_type ?? 'authorization_code';
+
+    if (grantType === 'authorization_code') {
+      handleAuthorizationCodeGrant(body, res);
+    } else if (grantType === 'refresh_token') {
+      handleRefreshTokenGrant(body, res);
+    } else {
+      sendTokenError(res, 'unsupported_grant_type', `Unsupported grant_type: ${grantType}`);
+    }
   });
 
   // Userinfo endpoint: returns user information based on the provided token
@@ -428,16 +534,17 @@ const oidcMockServerMiddleware = ({
   router.get('/.well-known/openid-configuration', (_, res) => {
     res.json({
       issuer,
-      authorization_endpoint: `${issuer}/oauth/authorize`,
-      token_endpoint: `${issuer}/oauth/token`,
-      userinfo_endpoint: `${issuer}/userinfo`,
-      jwks_uri: `${issuer}/token_keys`,
-      end_session_endpoint: `${issuer}/logout`,
+      authorization_endpoint: `${publicBase}/oauth/authorize`,
+      token_endpoint: `${issuerBase}/oauth/token`,
+      userinfo_endpoint: `${issuerBase}/userinfo`,
+      jwks_uri: `${issuerBase}/token_keys`,
+      end_session_endpoint: `${publicBase}/logout`,
       response_types_supported: ['code'],
-      grant_types_supported: ['authorization_code'],
+      grant_types_supported: ['authorization_code', 'refresh_token'],
+      token_endpoint_auth_methods_supported: ['client_secret_basic', 'client_secret_post', 'none'],
       subject_types_supported: ['public'],
       id_token_signing_alg_values_supported: ['RS256'],
-      scopes_supported: Array.from(new Set(['openid', ...Object.keys(scopes || {})])),
+      scopes_supported: Array.from(new Set(['openid', 'offline_access', ...Object.keys(scopes || {})])),
       code_challenge_methods_supported: ['S256', 'plain'],
     });
   });
@@ -464,7 +571,7 @@ const oidcMockServerMiddleware = ({
     const state = typeof params.state === 'string' ? params.state : undefined;
 
     // Best-effort session identification and cleanup
-    let sid = (req.cookies.sid as string | undefined) || undefined;
+    let sid = (req.cookies[SESSION_COOKIE] as string | undefined) || undefined;
     if (!sid && idTokenHint) {
       try {
         const { payload } = decodeJwt(idTokenHint);
@@ -483,7 +590,7 @@ const oidcMockServerMiddleware = ({
     }
 
     // Clear the session cookie regardless
-    res.clearCookie('sid');
+    res.clearCookie(SESSION_COOKIE);
 
     if (postLogoutRedirectUri) {
       const url = new URL(postLogoutRedirectUri, postLogoutRedirectUri);

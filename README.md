@@ -17,7 +17,9 @@ A lightweight mock server for simulating OpenID Connect (OIDC) providers. Design
 
 ### OIDC Features
 
-- ✅ **Authorization Code Flow with PKCE** (`S256` and `plain` challenge methods)
+- ✅ **Authorization Code Flow**, with optional PKCE (`S256` and `plain` challenge methods)
+- ✅ **Refresh tokens** with rotation (request the `offline_access` scope)
+- ✅ CORS, so browser apps can call the server directly
 - ✅ RS256 signed JWT tokens (ID token and access token)
 - ✅ Configurable users, claims, and scopes
 - ✅ Configurable token expiration
@@ -40,7 +42,7 @@ A lightweight mock server for simulating OpenID Connect (OIDC) providers. Design
 
 ## What's NOT Implemented
 
-- ❌ Implicit, Client Credentials, Password, Hybrid, and Refresh Token flows
+- ❌ Implicit, Client Credentials, Password, and Hybrid flows
 - ❌ Client authentication (client secrets are not validated)
 - ❌ Token signature verification, revocation, or introspection
 - ❌ Redirect URI validation
@@ -107,8 +109,10 @@ services:
     volumes:
       - ./oidc-config.json:/workspace/config.json
     environment:
-      - PORT=3000
-      - HOST=http://localhost
+      # Must match the issuer URL your app is configured with
+      - ISSUER=http://oidc-mock:3000
+      # How the browser reaches the mock server
+      - PUBLIC_URL=http://localhost:3000
 
   my-app:
     build: .
@@ -118,6 +122,8 @@ services:
       - OIDC_ISSUER=http://oidc-mock:3000
 ```
 
+Inside the Compose network your app reaches the server as `oidc-mock`, but your browser can only reach it through `localhost`. With `PUBLIC_URL` set, the discovery document points the browser to `localhost` for login and logout, while the issuer and all other endpoints use `oidc-mock`.
+
 ## Configuration
 
 ### Configuration Options
@@ -125,10 +131,12 @@ services:
 | Option | Type | Required | Default | Description |
 |--------|------|----------|---------|-------------|
 | `issuer` | `string` | Yes | - | Issuer URL (must be valid URL) |
+| `publicUrl` | `string` | No | `issuer` | Base URL for the endpoints the browser navigates to (login and logout), if it differs from the issuer |
 | `users` | `User[]` | Yes | - | Array of users (each must have `sub` field) |
 | `baseClaims` | `object` | No | `{}` | Claims included for all users |
 | `scopes` | `object` | No | `{}` | Maps scope names to claim arrays |
 | `tokenExpiration` | `number` | No | `3600` | Token expiration in seconds |
+| `refreshTokenExpiration` | `number` | No | `2592000` | Refresh token expiration in seconds (30 days) |
 | `keys` | `object` | No | Auto-generated | RSA key pair (`publicKey`, `privateKey` in PEM format) |
 | `logger` | `object` | No | `console` | Custom logger with `log` method |
 
@@ -270,13 +278,15 @@ GET /oauth/authorize?client_id=...&redirect_uri=...&response_type=code&scope=ope
 
 Displays a login form. After login, redirects to `redirect_uri` with an authorization code.
 
+`client_id`, `redirect_uri`, `response_type` and `scope` are required. `state`, `nonce` and PKCE are optional. If `code_challenge` is sent, the token request must include the matching `code_verifier`.
+
 ### Token Exchange
 
 ```
 POST /oauth/token
 Content-Type: application/x-www-form-urlencoded
 
-code=...&code_verifier=...
+grant_type=authorization_code&code=...&code_verifier=...
 ```
 
 Returns:
@@ -288,6 +298,23 @@ Returns:
   "expires_in": 3600
 }
 ```
+
+### Refresh Tokens
+
+If the authorization request included the `offline_access` scope, the token response also contains a `refresh_token`:
+
+```
+POST /oauth/token
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=refresh_token&refresh_token=...
+```
+
+- Each refresh token works once. The response contains its replacement.
+- An optional `scope` parameter can narrow the scope of the new tokens.
+- Refresh tokens are kept in memory, so they are lost when the server restarts. Logging out does not revoke them.
+
+To test refreshing, set a short `tokenExpiration`. To test expired sessions, also set a short `refreshTokenExpiration`.
 
 ### UserInfo
 
@@ -349,10 +376,20 @@ The server runs on `http://localhost:3000`, the test client on `http://localhost
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PORT` | `3000` | Server port |
-| `HOST` | `http://localhost` | Server host (used for issuer URL) |
+| `ISSUER` | - | Full issuer URL |
+| `HOST` | - | Server host. If `ISSUER` is not set, the issuer is `HOST:PORT` |
+| `PUBLIC_URL` | - | Base URL the browser uses, if it differs from the issuer |
 | `CONFIG_PATH` | `./server-config.json` | Path to configuration file |
 | `PUBLIC_KEY_PEM` | - | PEM-encoded public key |
 | `PRIVATE_KEY_PEM` | - | PEM-encoded private key |
+
+Environment variables take precedence over the config file. If neither sets an issuer, it is `http://localhost:PORT`.
+
+### Testing
+
+```bash
+npm test
+```
 
 ### Building
 

@@ -4,10 +4,6 @@ import fs from 'fs';
 
 const app = express();
 const port = +(process.env.PORT || 3000);
-const host = process.env.HOST || `http://localhost`;
-
-const issuer = `${host}:${port}`;
-
 const configFilePath = process.env.CONFIG_PATH || './server-config.json';
 let config: any;
 
@@ -27,8 +23,16 @@ const keys = typeof publicKey === 'string' && typeof privateKey === 'string' ? {
   privateKey
 } : undefined;
 
-app.use(oidcMockServerMiddleware({ ...config, issuer, keys }));
+// Environment variables take precedence over the config file
+const issuer =
+  process.env.ISSUER ||
+  (process.env.HOST && `${process.env.HOST}:${port}`) ||
+  config.issuer ||
+  `http://localhost:${port}`;
+const publicUrl = process.env.PUBLIC_URL || config.publicUrl;
+
+app.use(oidcMockServerMiddleware({ ...config, issuer, publicUrl, keys: keys ?? config.keys }));
 
 app.listen(port, () => {
-  console.log(`OIDC mock server running on ${host}:${port}`);
+  console.log(`OIDC mock server listening on port ${port} (issuer: ${issuer})`);
 });
