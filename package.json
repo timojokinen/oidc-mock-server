@@ -5,6 +5,9 @@
   "private": false,
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "run:server": "tsx watch server.ts",
     "run:client": "tsx watch client.ts",
