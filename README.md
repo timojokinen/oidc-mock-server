@@ -18,7 +18,7 @@ A lightweight mock server for simulating OpenID Connect (OIDC) providers. Design
 ### OIDC Features
 
 - ✅ **Authorization Code Flow**, with optional PKCE (`S256` and `plain` challenge methods)
-- ✅ **Refresh tokens** with rotation (request the `offline_access` scope)
+- ✅ **Refresh tokens**, optionally rotated (for the `offline_access` scope, or always)
 - ✅ CORS, so browser apps can call the server directly
 - ✅ RS256 signed JWT tokens (ID token and access token)
 - ✅ Configurable users, claims, and scopes
@@ -137,6 +137,8 @@ Inside the Compose network your app reaches the server as `oidc-mock`, but your 
 | `scopes` | `object` | No | `{}` | Maps scope names to claim arrays |
 | `tokenExpiration` | `number` | No | `3600` | Token expiration in seconds |
 | `refreshTokenExpiration` | `number` | No | `2592000` | Refresh token expiration in seconds (30 days) |
+| `refreshTokens` | `string` | No | `offline_access` | When refresh tokens are issued: `offline_access` (only if that scope is requested) or `always` |
+| `rotateRefreshTokens` | `boolean` | No | `true` | Whether each refresh token works only once and is replaced on refresh |
 | `keys` | `object` | No | Auto-generated | RSA key pair (`publicKey`, `privateKey` in PEM format) |
 | `logger` | `object` | No | `console` | Custom logger with `log` method |
 
@@ -301,7 +303,7 @@ Returns:
 
 ### Refresh Tokens
 
-If the authorization request included the `offline_access` scope, the token response also contains a `refresh_token`:
+If the authorization request included the `offline_access` scope, the token response also contains a `refresh_token`. With `refreshTokens: "always"`, it is included for every authorization request, like providers that decide based on the client's grant types (e.g. Cloud Foundry UAA).
 
 ```
 POST /oauth/token
@@ -310,7 +312,7 @@ Content-Type: application/x-www-form-urlencoded
 grant_type=refresh_token&refresh_token=...
 ```
 
-- Each refresh token works once. The response contains its replacement.
+- Each refresh token works once. The response contains its replacement. With `rotateRefreshTokens: false`, the response contains the same refresh token, which can be reused until it expires.
 - An optional `scope` parameter can narrow the scope of the new tokens.
 - Refresh tokens are kept in memory, so they are lost when the server restarts. Logging out does not revoke them.
 

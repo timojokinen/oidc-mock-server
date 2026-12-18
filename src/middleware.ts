@@ -25,8 +25,15 @@ export type Options = {
     [key: string]: string[];
   };
   tokenExpiration?: number;
-  /** Refresh token lifetime in seconds. Refresh tokens are issued when `offline_access` is requested. */
+  /** Refresh token lifetime in seconds */
   refreshTokenExpiration?: number;
+  /**
+   * When refresh tokens are issued: only if `offline_access` is requested (default),
+   * or always (like providers that decide based on the client's grant types, e.g. Cloud Foundry UAA)
+   */
+  refreshTokens?: 'offline_access' | 'always';
+  /** Whether each refresh token can only be used once and is replaced on refresh. Defaults to `true`. */
+  rotateRefreshTokens?: boolean;
   keys?: {
     publicKey: string;
     privateKey: string;
@@ -64,6 +71,8 @@ const oidcMockServerMiddleware = ({
   publicUrl = issuer,
   tokenExpiration = 3600,
   refreshTokenExpiration = 30 * 24 * 3600,
+  refreshTokens: refreshTokenIssuing = 'offline_access',
+  rotateRefreshTokens = true,
   users,
   baseClaims,
   scopes,
@@ -268,13 +277,26 @@ const oidcMockServerMiddleware = ({
       scopes: z.record(z.string(), z.array(z.string())).optional(),
       tokenExpiration: z.number(),
       refreshTokenExpiration: z.number(),
+      refreshTokens: z.enum(['offline_access', 'always']),
+      rotateRefreshTokens: z.boolean(),
       keys: z
         .object({
           publicKey: z.string().refine(val => pemRegex.test(val), { message: 'Invalid public key PEM format' }),
           privateKey: z.string().refine(val => pemRegex.test(val), { message: 'Invalid private key PEM format' }),
         })
         .optional(),
-    }).parse({ issuer, publicUrl, users, baseClaims, scopes, tokenExpiration, refreshTokenExpiration, keys });
+    }).parse({
+      issuer,
+      publicUrl,
+      users,
+      baseClaims,
+      scopes,
+      tokenExpiration,
+      refreshTokenExpiration,
+      refreshTokens: refreshTokenIssuing,
+      rotateRefreshTokens,
+      keys,
+    });
   } catch (error) {
     if (error instanceof z.ZodError) {
       const formattedErrors = error.issues.map(err => `${err.path.join('.')}: ${err.message}`).join(', ');
@@ -314,8 +336,13 @@ const oidcMockServerMiddleware = ({
    * Sign and send the tokens for a grant
    * @param grant The user, client and originally granted scope
    * @param options.scope Scope for the new tokens, if narrower than the granted scope
+   * @param options.refreshToken Refresh token to send back instead of issuing a new one
    */
-  function sendTokens(res: express.Response, grant: Grant, options: { scope?: string; nonce?: string } = {}): void {
+  function sendTokens(
+    res: express.Response,
+    grant: Grant,
+    options: { scope?: string; nonce?: string; refreshToken?: string } = {},
+  ): void {
     const user = users.find(u => u.sub === grant.sub);
     if (!user) {
       sendTokenError(res, 'invalid_grant', `User with sub ${grant.sub} does not exist.`);
@@ -346,8 +373,8 @@ const oidcMockServerMiddleware = ({
 
     const token = signJwt({ ...requiredClaims, ...requestedClaims }, privateKey, { algorithm: 'RS256', keyid: kid });
 
-    let refreshToken: string | undefined;
-    if (grant.scope.split(' ').includes('offline_access')) {
+    let refreshToken = options.refreshToken;
+    if (!refreshToken && (refreshTokenIssuing === 'always' || grant.scope.split(' ').includes('offline_access'))) {
       refreshToken = crypto.randomUUID();
       refreshTokens.set(refreshToken, {
         sub: grant.sub,
@@ -467,7 +494,8 @@ const oidcMockServerMiddleware = ({
   }
 
   /**
-   * Refresh tokens are rotated: each one can be used once and is replaced by the one in the response
+   * Refresh tokens are rotated by default: each one can be used once and is replaced by the one in the response.
+   * Without rotation the same refresh token is returned and stays valid until it expires.
    */
   function handleRefreshTokenGrant(body: Record<string, any>, res: express.Response): void {
     const { refresh_token, scope } = body;
@@ -490,6 +518,10 @@ const oidcMockServerMiddleware = ({
       return;
     }
 
+    if (!rotateRefreshTokens) {
+      sendTokens(res, grant, { scope: requestedScope, refreshToken: refresh_token });
+      return;
+    }
     refreshTokens.delete(refresh_token);
     sendTokens(res, grant, { scope: requestedScope });
   }

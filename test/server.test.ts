@@ -183,6 +183,18 @@ test('refresh tokens are issued for offline_access and rotated', async t => {
   assert.equal((await refresh(base, second.body.refresh_token)).status, 200);
 });
 
+test('refresh tokens can be issued without offline_access and reused', async t => {
+  const base = await start(t, { refreshTokens: 'always', rotateRefreshTokens: false });
+  const first = (await exchange(base, await getCode(base))).body;
+  assert.ok(first.refresh_token);
+
+  for (let i = 0; i < 2; i++) {
+    const { status, body } = await refresh(base, first.refresh_token);
+    assert.equal(status, 200);
+    assert.equal(body.refresh_token, first.refresh_token);
+  }
+});
+
 test('refreshing can narrow the scope but not widen it', async t => {
   const base = await start(t);
   const code = await getCode(base, { scope: 'openid email offline_access' });
